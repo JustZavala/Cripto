@@ -1,0 +1,281 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# streamlit_app.py
+# ─────────────────────────────────────────────────────────────────────────────
+# Dashboard de criptomonedas (top por market cap) con gráficos y tabla.
+# * Sin llaves API (usa CoinGecko pública)
+# * Eficiente: cache + reintentos + mínimos llamados
+# * Preparado para desplegar en Streamlit Cloud o local
+# ─────────────────────────────────────────────────────────────────────────────
+
+import math
+import time
+from datetime import datetime, timezone
+
+import pandas as pd
+import requests
+import streamlit as st
+import plotly.express as px
+from requests.adapters import HTTPAdapter, Retry
+
+# ----------------------------
+# Configuración de la página
+# ----------------------------
+st.set_page_config(
+    page_title="Top Crypto Dashboard",
+    page_icon="💹",
+    layout="wide",
+)
+
+# ----------------------------
+# Utilidades
+# ----------------------------
+
+def _session_with_retries(total=3, backoff=0.3):
+    retry = Retry(
+        total=total,
+        backoff_factor=backoff,
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=("GET", "HEAD"),
+        raise_on_status=False,
+    )
+    s = requests.Session()
+    s.headers.update({
+        "User-Agent": "streamlit-top-crypto-dashboard/1.0 (https://streamlit.io)",
+        "Accept": "application/json",
+    })
+    s.mount("https://", HTTPAdapter(max_retries=retry))
+    return s
+
+SESSION = _session_with_retries()
+BASE = "https://api.coingecko.com/api/v3"
+
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_markets(vs_currency: str = "usd", per_page: int = 50, page: int = 1) -> pd.DataFrame:
+    """Top monedas por market cap (1 llamada)."""
+    params = {
+        "vs_currency": vs_currency,
+        "order": "market_cap_desc",
+        "per_page": per_page,
+        "page": page,
+        "sparkline": "false",
+        "price_change_percentage": "1h,24h,7d,30d,1y",
+        "locale": "es",
+    }
+    r = SESSION.get(f"{BASE}/coins/markets", params=params, timeout=30)
+    r.raise_for_status()
+    data = r.json()
+    if not isinstance(data, list):
+        raise RuntimeError("Respuesta inesperada del API de CoinGecko.")
+    df = pd.DataFrame(data)
+    # Columnas clave con nombres amigables
+    rename_map = {
+        "id": "id",
+        "symbol": "símbolo",
+        "name": "moneda",
+        "market_cap_rank": "rank",
+        "current_price": "precio",
+        "market_cap": "market_cap",
+        "total_volume": "volumen_24h",
+        "circulating_supply": "circulante",
+        "price_change_percentage_1h_in_currency": "chg_1h_%",
+        "price_change_percentage_24h_in_currency": "chg_24h_%",
+        "price_change_percentage_7d_in_currency": "chg_7d_%",
+        "price_change_percentage_30d_in_currency": "chg_30d_%",
+        "price_change_percentage_1y_in_currency": "chg_1y_%",
+    }
+    df = df.rename(columns=rename_map)
+    # Tipos numéricos limpios
+    pct_cols = [c for c in df.columns if c.endswith("%")]
+    for c in ["precio", "market_cap", "volumen_24h", "circulante", *pct_cols]:
+        if c in df:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+    return df
+
+@st.cache_data(ttl=600, show_spinner=False)
+def fetch_history(coin_id: str, vs_currency: str = "usd", days: int = 30) -> pd.DataFrame:
+    """Precios históricos (línea) por moneda. 1 llamada por moneda seleccionada."""
+    params = {
+        "vs_currency": vs_currency,
+        "days": days,
+        "interval": "daily",
+    }
+    r = SESSION.get(f"{BASE}/coins/{coin_id}/market_chart", params=params, timeout=30)
+    r.raise_for_status()
+    data = r.json()
+    prices = data.get("prices", [])
+    hist = pd.DataFrame(prices, columns=["ts_ms", "price"])  # timestamp en ms, precio
+    hist["ts"] = pd.to_datetime(hist["ts_ms"], unit="ms", utc=True).dt.tz_convert("UTC")
+    hist["coin_id"] = coin_id
+    return hist[["ts", "price", "coin_id"]]
+
+# Formateadores
+
+def fmt_money(x: float, currency: str = "USD") -> str:
+    if x is None or (isinstance(x, float) and (math.isnan(x) or math.isinf(x))):
+        return "—"
+    # Notación compacta (K, M, B, T)
+    absx = abs(x)
+    if absx >= 1_000_000_000_000:
+        val = x / 1_000_000_000_000
+        suf = "T"
+    elif absx >= 1_000_000_000:
+        val = x / 1_000_000_000
+        suf = "B"
+    elif absx >= 1_000_000:
+        val = x / 1_000_000
+        suf = "M"
+    elif absx >= 1_000:
+        val = x / 1_000
+        suf = "K"
+    else:
+        return f"{currency} {x:,.2f}"
+    return f"{currency} {val:,.2f}{suf}"
+
+
+def fmt_pct(x: float) -> str:
+    if x is None or (isinstance(x, float) and (math.isnan(x) or math.isinf(x))):
+        return "—"
+    return f"{x:,.2f}%"
+
+# ----------------------------
+# Sidebar (controles)
+# ----------------------------
+with st.sidebar:
+    st.header("⚙️ Controles")
+    vs_currency = st.selectbox("Moneda base", ["usd", "eur", "pen", "mxn", "brl"], index=0)
+    top_n = st.slider("Cantidad de monedas (Top por Market Cap)", min_value=5, max_value=100, value=25, step=5)
+    days_hist = st.select_slider("Días de histórico (línea)", options=[7, 14, 30, 60, 90, 180, 365, 1095], value=90)
+    st.caption("Los datos se cachean 5 minutos para evitar límites del API.")
+    refresh = st.button("🔄 Actualizar ahora", help="Ignora cache y vuelve a consultar el API")
+
+if refresh:
+    fetch_markets.clear()
+    fetch_history.clear()
+
+# ----------------------------
+# Carga de datos
+# ----------------------------
+with st.spinner("Cargando datos del mercado..."):
+    markets = fetch_markets(vs_currency=vs_currency, per_page=top_n, page=1)
+
+last_update = datetime.now(timezone.utc)
+
+# ----------------------------
+# Encabezado
+# ----------------------------
+st.title("💹 Top Crypto Dashboard")
+st.caption(
+    "Fuente: CoinGecko (API pública). Este panel muestra las principales criptomonedas por capitalización de mercado con métricas de cambio porcentual y volumen."
+)
+
+# ----------------------------
+# Métricas rápidas
+# ----------------------------
+colA, colB, colC, colD = st.columns(4)
+if not markets.empty:
+    mcap_total = markets["market_cap"].sum()
+    vol_total = markets["volumen_24h"].sum()
+    precio_prom = markets["precio"].mean()
+    chg24_median = markets["chg_24h_%"].median()
+    colA.metric("Cap. de mercado total (Top)", fmt_money(mcap_total, vs_currency.upper()))
+    colB.metric("Volumen 24h (Top)", fmt_money(vol_total, vs_currency.upper()))
+    colC.metric("Precio promedio", fmt_money(precio_prom, vs_currency.upper()))
+    colD.metric("Mediana % 24h", fmt_pct(chg24_median))
+
+# ----------------------------
+# Tabla principal
+# ----------------------------
+show_cols = [
+    "rank", "moneda", "símbolo", "precio", "market_cap", "volumen_24h",
+    "circulante", "chg_1h_%", "chg_24h_%", "chg_7d_%", "chg_30d_%", "chg_1y_%"
+]
+
+display = markets[show_cols].copy()
+display = display.sort_values("rank").reset_index(drop=True)
+
+# Formato amigable para varias columnas
+for c in ["precio", "market_cap", "volumen_24h", "circulante"]:
+    display[c] = display[c].map(lambda v: fmt_money(v, vs_currency.upper()))
+for c in ["chg_1h_%", "chg_24h_%", "chg_7d_%", "chg_30d_%", "chg_1y_%"]:
+    display[c] = display[c].map(fmt_pct)
+
+st.subheader("📊 Tabla de monedas (Top por market cap)")
+st.dataframe(
+    display,
+    use_container_width=True,
+    hide_index=True,
+)
+
+# ----------------------------
+# Top N por capitalización (barra)
+# ----------------------------
+bar_df = markets.sort_values("market_cap", ascending=False).head(min(15, top_n))
+fig_bar = px.bar(
+    bar_df,
+    x="moneda",
+    y="market_cap",
+    hover_data={"market_cap": ":,.0f"},
+    title=f"Top {min(15, top_n)} por capitalización (base: {vs_currency.upper()})",
+    labels={"moneda": "Moneda", "market_cap": "Capitalización"},
+)
+fig_bar.update_layout(margin=dict(l=10, r=10, t=40, b=10))
+st.subheader("🏆 Capitalización de mercado (Top 15)")
+st.plotly_chart(fig_bar, use_container_width=True)
+
+# ----------------------------
+# Histórico de precios (línea)
+# ----------------------------
+st.subheader("📈 Histórico de precios")
+ids_options = markets["id"].tolist()
+name_map = dict(zip(markets["id"], markets["moneda"]))
+sel_ids = st.multiselect(
+    "Selecciona hasta 6 monedas para la serie temporal",
+    options=ids_options,
+    default=ids_options[:3],
+    max_selections=6,
+)
+
+if sel_ids:
+    with st.spinner("Descargando históricos..."):
+        hist_list = []
+        for cid in sel_ids:
+            hist = fetch_history(cid, vs_currency=vs_currency, days=days_hist)
+            hist["Moneda"] = name_map.get(cid, cid)
+            hist_list.append(hist)
+        hist_all = pd.concat(hist_list, ignore_index=True)
+    fig_line = px.line(
+        hist_all,
+        x="ts",
+        y="price",
+        color="Moneda",
+        labels={"ts": "Fecha", "price": f"Precio ({vs_currency.upper()})"},
+        title=f"Precio histórico ({days_hist} días)",
+    )
+    fig_line.update_layout(margin=dict(l=10, r=10, t=40, b=10))
+    st.plotly_chart(fig_line, use_container_width=True)
+else:
+    st.info("Selecciona al menos 1 moneda para ver el histórico.")
+
+# ----------------------------
+# Footer
+# ----------------------------
+st.caption(
+    f"Última actualización: {last_update.strftime('%Y-%m-%d %H:%M')} UTC · Intervalo cache mercados: 5 min · históricos: 10 min"
+)
+st.caption("Aviso: La información es provista 'tal cual' por CoinGecko. No es asesoría financiera.")
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Instrucciones de ejecución
+# ─────────────────────────────────────────────────────────────────────────────
+# 1) Instala dependencias:  pip install -r requirements.txt
+# 2) Ejecuta:               streamlit run streamlit_app.py
+# 3) Opcional (Streamlit Cloud): sube estos dos archivos al repo de GitHub.
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# requirements.txt (inclúyelo como archivo aparte en tu repo)
+# ─────────────────────────────────────────────────────────────────────────────
+# streamlit==1.39.0
+# pandas==2.2.3
+# requests==2.32.3
+# plotly==5.24.1
